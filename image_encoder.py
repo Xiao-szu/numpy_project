@@ -72,7 +72,7 @@ class TransformerBlock:
         update = self.attention(self.norm1(x), causal=causal)
 
         # TODO-04a: first residual addition. Name the result residual.
-        raise NotImplementedError('TODO-04a: add the attention update to x')
+        residual = x + update  # [B,N,D]
 
         # Given: the second Norm and the exact checkpoint activation helper.
         u = self.norm2(residual)
@@ -80,7 +80,9 @@ class TransformerBlock:
         # TODO-04b: MLP = GELU(u @ W1.T + b1) @ W2.T + b2.
         # hidden: [B,N,3072], mlp_update: [B,N,768] for the image tower.
         # Return residual + mlp_update. Both residual paths retain [B,N,D].
-        raise NotImplementedError('TODO-04b: MLP and the second residual')
+        hidden = self.gelu(u @ self.fc1_weight.T + self.fc1_bias)  # [B,N,3072]
+        mlp_update = hidden @ self.fc2_weight.T + self.fc2_bias  # [B,N,768]
+        return residual + mlp_update
 
 
 class ImageEncoder:
@@ -116,14 +118,15 @@ class ImageEncoder:
         patches = self.patchify(images)  # [B,49,3072]
 
         # TODO-05a: project patches to [B,49,768]. There is no patch bias.
-        raise NotImplementedError('TODO-05a: apply the supplied patch projection')
+        projected = patches @ self.patch_weight.T  # [B,49,768]
 
         # Given: one supplied CLS row per image.
         cls = np.tile(self.cls, (images.shape[0], 1, 1))
 
         # TODO-05b: prepend CLS on the token axis, then add learned positions.
         # Return [B,50,768]. self.position broadcasts over B.
-        raise NotImplementedError('TODO-05b: CLS, patch rows and positions')
+        tokens = np.concatenate([cls, projected], axis=1)  # [B,50,768]
+        return tokens + self.position  # [50,768] -> [B,50,768]
 
     def encode_tokens(self, images):
         """Provided assembly of token input and the 12 blocks; [B,50,768]."""
@@ -139,6 +142,6 @@ class ImageEncoder:
         # Select CLS, apply post_norm, and project with self.projection.
         # [B,50,768] -> [B,768] -> [B,512]. visual.proj is already [in,out].
         # Name the projected array output. The final unit-vector helper is given.
-        raise NotImplementedError('TODO-06: CLS selection, post-Norm and projection')
+        output = self.post_norm(tokens[:, 0, :]) @ self.projection  # [B,512]
 
         return unit_vector(output)
