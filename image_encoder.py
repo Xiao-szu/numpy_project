@@ -99,7 +99,14 @@ class ImageEncoder:
         """
         # TODO-01: separate patch-grid axes; reorder; flatten.
         # Input [B,3,224,224], return [B,49,3072].
-        raise NotImplementedError('TODO-01: turn each image into 49 patch rows')
+        patch = 32
+        batch, channels, height, width = images.shape
+        if height % patch or width % patch:
+            raise ValueError(f'image size {height}x{width} is not a multiple of {patch}')
+        grid = height // patch, width // patch
+        grid_view = images.reshape(batch, channels, grid[0], patch, grid[1], patch)
+        ordered = grid_view.transpose(0, 2, 4, 1, 3, 5)  # [B,G,G,C,P,P]
+        return ordered.reshape(batch, grid[0] * grid[1], channels * patch * patch)
 
     def embed(self, images):
         patches = self.patchify(images)  # [B,49,3072]
