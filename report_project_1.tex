@@ -1,0 +1,306 @@
+% ============================================================
+%  深圳大学实验报告：Project 1 —— 用 NumPy 复现 CLIP ViT-B-32 图像编码器
+%  基于课程模板 report_project1.tex 改写：保留封面、五节结构与批阅页。
+%  编译：XeLaTeX（Overleaf 默认即可）。中文字体优先 Noto Serif CJK SC，
+%  本机没有该字体时自动退回 SimSun。
+%  篇幅：封面 1 页 + 正文 3 页 + 批阅页 1 页 = 5 页。
+% ============================================================
+
+\documentclass[a4paper,12pt]{article}
+
+% ----------------------------
+% 中文与字体支持
+% ----------------------------
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\IfFontExistsTF{Noto Serif CJK SC}
+  {\setCJKmainfont{Noto Serif CJK SC}}
+  {\setCJKmainfont{SimSun}}
+
+% ----------------------------
+% 页面设置与常用宏包
+% ----------------------------
+\usepackage{geometry}
+\geometry{left=1in, right=1in, top=1in, bottom=1in}
+
+\usepackage{longtable}
+\usepackage{graphicx}
+\usepackage{fancyhdr}
+\usepackage{tikz}
+\usetikzlibrary{calc}
+\usepackage{verbatim}
+\usepackage{float}
+\usepackage{array}   % 表格列格式（>{\raggedright\arraybackslash}p{...}）
+
+\fancyhf{}
+\fancyhead[C]{}
+\fancyhead[R]{}
+
+% 表格列间距与行距，保证网格线之间不拥挤
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.22}
+
+\begin{document}
+
+% ============================================================
+% 封面页
+% ============================================================
+\begin{titlepage}
+    \centering
+    \vspace*{2cm}
+    \Huge{\textbf{深 \ 圳 \ 大 \ 学 \ 实 验  \ 报 \ 告}}\\[1.5cm]
+
+    {\Large\textbf{课程名称}\quad\underline{\makebox[8cm][c]{Python程序设计}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{项目名称}}
+\underline{\makebox[8cm][c]{NumPy 复现 CLIP 图像编码器}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{学 \quad \quad 院}}
+\underline{\makebox[8cm][c]{人工智能学院}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{专 \quad \quad 业}}
+\underline{\makebox[8cm][c]{人工智能IEEE荣誉班02}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{指导教师}}
+\underline{\makebox[8cm][c]{舒婷}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{报 \quad 告 \quad 人}}
+\underline{\makebox[3cm][c]{肖瑶}}
+\hspace{0.5cm}
+\textbf{学号}
+\underline{\makebox[3cm][c]{2025100034}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{实验时间}}
+\underline{\makebox[8cm][c]{2026 年 11 月 29 日}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{提交时间}}
+\underline{\makebox[8cm][c]{2026 年 11 月 29 日}}}\\[1.5cm]
+
+    \vfill
+    \Large{\textbf{教务处制}}
+\end{titlepage}
+
+\newpage
+
+\section{任务与方法}
+
+\subsection{任务}
+
+这次要补的是 \texttt{image\_encoder.py}，里面留了六个 TODO，全部用 NumPy 写，不许用 PyTorch、OpenCLIP 这些框架。参数是老师给好的，不训练也不能改，写完拿 \texttt{check.py} 和一份独立的 PyTorch FP32 参考对数值：输出 token 容差 \texttt{atol=2e-5}、\texttt{rtol=2e-4}，内部 token 松一点 \texttt{2e-4}，预处理最严 \texttt{2e-6}。六个 TODO 按顺序是 patch 切分（01）、多头拆分（02）、注意力（03）、Transformer 块（04）、CLS 和位置（05）、最后取 CLS 归一化再投影（06）。
+
+\subsection{数据与输入输出}
+
+输入是附件里的 10 张图，先过 \texttt{preprocess\_image.py}（缩放、中心裁剪、按 mean/std 归一化），得到 float32 的 \texttt{[B,3,224,224]}。权重在 \texttt{weights/image\_encoder.npz}，152 个视觉张量，一共 87,849,216 个 float32。中间有几个躲不开的形状：切成 patch 之后是 \texttt{[B,49,3072]}（49 = 7$\times$7，每块 32$\times$32$\times$3），接上 CLS 和位置是 \texttt{[B,50,768]}，最后输出 \texttt{[B,512]}。输出每一行都是单位长度，后面图文检索就是拿这一行去算相似度。
+
+\subsection{方法}
+
+动手之前我先在纸上把每段的形状写了一遍，因为 ViT 这种结构最怕轴转错：代码照样能跑，只是结果全错，反而比报错更难查。几个关键做法：
+
+\begin{itemize}
+
+  \item patch 切分：\texttt{[B,3,224,224]} 先 reshape 成 \texttt{(B,3,7,32,7,32)}，再 \texttt{transpose(0,2,4,1,3,5)} 变成 \texttt{(B,7,7,3,32,32)}，让 patch 网格排在最前面，最后 flatten 成 \texttt{[B,49,3072]}；
+
+  \item 权重方向：除了 \texttt{visual.proj} 本身是 \texttt{[in,out]}，其余线性层都按 \texttt{[out,in]} 存，所以统一右乘 \texttt{weight.T}；\texttt{conv1.weight} 原来是 \texttt{[768,3,32,32]}，reshape 成 \texttt{[768,3072]} 后用 \texttt{patch\_weight.T} 投影，没有 bias；
+
+  \item 多头：\texttt{[B,N,768]} reshape 成 \texttt{(B,N,12,64)}，再 \texttt{transpose(0,2,1,3)} 得到 \texttt{[B,12,N,64]}。算分数时 k 只交换最后两个轴，不用连 batch 和 head 一起转，12 个头各算各的；
+
+  \item 残差：先 \texttt{residual = x + update}，MLP 那边最后返回 \texttt{residual + mlp\_update}，中间隐层 \texttt{[B,N,3072]}，出来又回到 \texttt{[B,N,768]}；
+
+  \item 收尾：取 \texttt{tokens[:,0,:]} 这一行 CLS，过 \texttt{ln\_post}，乘上 \texttt{visual.proj}，最后交给 helpers 里的 \texttt{unit\_vector} 归一化。
+
+\end{itemize}
+
+
+\section{可复现性}
+
+\subsection{环境与依赖}
+
+我这边是 Python 3.14.10、NumPy 2.5.5（BLAS 是 scipy-openblas 0.3.34）、Pillow 12.3.0。不用显卡，不用装 PyTorch，也不用联网，图片和权重都在附件里。
+
+\subsection{运行步骤}
+
+在放 \texttt{image\_encoder.py} 的目录下先跑 \texttt{python check.py --stage patches}，然后 \texttt{tokens}、\texttt{block0}、\texttt{last\_tokens}、\texttt{output}、\texttt{batch} 一个个来；图省事就 \texttt{python check.py --stage all} 一次跑完。只要输出文件的话用 \texttt{python run.py --output output\_tokens.npz}。
+
+\subsection{文件结构与提交}
+
+我只改了 \texttt{image\_encoder.py}，\texttt{helpers.py}、\texttt{runtime.py}、\texttt{check.py} 都是原样。仓库里还有 \texttt{README.md}、\texttt{requirements.txt}、\texttt{assets/} 和 \texttt{weights/}。\\GitHub 地址：\texttt{https://github.com/Xiao-szu/numpy\_project.git}，已经对助教和老师开放读权限，提交记录也都留着。
+
+\subsection{参数与容差}
+
+全程 float32，没有升到 float64，因为参考实现也是 float32，升了精度反而对不上。容差照 \texttt{check.py} 里的设置：预处理 \texttt{2e-6}、内部 token \texttt{2e-4}、输出 token \texttt{2e-5}，\texttt{rtol} 统一 \texttt{2e-4}。另外 \texttt{check.py} 还会检查每个输出行的 L2 范数是 1。
+
+\section{结果与证据}
+
+\subsection{分阶段数值核对}
+
+\texttt{check.py --stage all} 跑下来八个阶段全 PASS。误差大概是这么走的：patch 阶段完全一致（\texttt{0}），到了 token 开始有 \texttt{1e-5} 量级的差，12 层走完到 \texttt{4.8e-05}，最后归一化一下反而只剩 \texttt{5.4e-07}。
+
+\begin{center}
+\footnotesize\textbf{表 1  八个阶段的实测误差（一次完整运行）}
+\end{center}
+\begingroup\footnotesize
+\begin{longtable}{|>{\raggedright\arraybackslash}p{2.1cm}|>{\raggedright\arraybackslash}p{3.6cm}|>{\raggedright\arraybackslash}p{2.7cm}|>{\raggedright\arraybackslash}p{2.7cm}|>{\raggedright\arraybackslash}p{1.9cm}|}
+\hline
+\textbf{阶段} & \textbf{输出 shape} & \textbf{max\_abs} & \textbf{mean\_abs} & \textbf{容差} \\
+\hline
+\endfirsthead
+\hline
+\textbf{阶段} & \textbf{输出 shape} & \textbf{max\_abs} & \textbf{mean\_abs} & \textbf{容差} \\
+\hline
+\endhead
+assets & 152 个张量 & 哈希全等 & — & — \\
+\hline
+preprocess & \texttt{(10,3,224,224)} & \texttt{0.000e+00} & \texttt{0.000e+00} & \texttt{2e-06} \\
+\hline
+patches & \texttt{(2,49,3072)} & \texttt{0.000e+00} & \texttt{0.000e+00} & \texttt{2e-04} \\
+\hline
+tokens & \texttt{(2,50,768)} & \texttt{4.005e-05} & \texttt{1.289e-06} & \texttt{2e-04} \\
+\hline
+block0 & \texttt{(2,50,768)} & \texttt{7.063e-06} & \texttt{3.250e-07} & \texttt{2e-04} \\
+\hline
+last\_tokens & \texttt{(2,50,768)} & \texttt{4.768e-05} & \texttt{2.696e-06} & \texttt{2e-04} \\
+\hline
+output & \texttt{(10,512)} & \texttt{5.439e-07} & \texttt{8.311e-08} & \texttt{2e-05} \\
+\hline
+batch & \texttt{(3,512)} & \texttt{4.619e-07} & \texttt{7.632e-08} & \texttt{2e-05} \\
+\hline
+\end{longtable}
+\endgroup
+
+\subsection{关键输出与性能}
+
+挑三个能直接对的地方看：(1) 10 张图的输出 token 最大误差 \texttt{5.44e-07}，比 \texttt{2e-5} 的容差小十几倍；(2) 每一行的 L2 范数我量了 min 和 max，都是 \texttt{1.0000000}，说明 \texttt{unit\_vector} 那步没写错；(3) 把顺序改成 \texttt{[1,0,1]}（第二张重复一次）再跑，结果跟一张张推理再拼回去只差 \texttt{9.3e-08}，也就是 batch 顺序不影响结果。单张图丢进去也能跑，输出 \texttt{(1,512)}，范数还是 1。
+
+性能上 10 张图跑一次要 \texttt{50.4 s}，差不多 5 秒一张，说实话比我想的慢。拆开看：\texttt{patchify} 处理 10 张图才 \texttt{1.6 ms}，\texttt{embed} 是 \texttt{2.1 s}，一个 Transformer 块处理 2 张图 \texttt{0.693 s}。瓶颈在 12 层的线性层，单次 \texttt{fc1} 就要 \texttt{52 ms}（大概 \texttt{4.5 GFLOPS}）；helpers 里 GELU 是 Python 的 for 循环，每图每层 \texttt{14.8 ms}，也就占单层的 4\%，不是主要开销。
+
+\subsection{边界}
+
+\begin{itemize}
+
+  \item 尺寸不是 32 的倍数时 \texttt{patchify} 会直接抛 \texttt{ValueError}，不会稀里糊涂算出错的 patch 数；$B=1$ 也能跑，输出 \texttt{(1,512)}，范数还是 1；
+
+  \item 乱序和重复图跟逐个推理一致（见 3.2），说明样本之间没有互相影响；
+
+  \item 推理全程没读 \texttt{assets/reference\_outputs.npz}，那个文件只被 \texttt{check.py} 用来比较。
+
+\end{itemize}
+
+
+\section{分析与反思}
+
+\subsection{形状陷阱的对照实验}
+
+patch 顺序和 head 轴这两处都属于“能跑但全错”的类型，所以我干脆把三处各改错一次，用同一份参考数据量了误差，结果放在表 2。
+
+\begin{center}
+\footnotesize\textbf{表 2  正确实现与三个错误变体的对照（只改一处）}
+\end{center}
+\begingroup\footnotesize
+\begin{longtable}{|>{\raggedright\arraybackslash}p{2.0cm}|>{\raggedright\arraybackslash}p{6.2cm}|>{\raggedright\arraybackslash}p{6.3cm}|}
+\hline
+\textbf{变体} & \textbf{改动} & \textbf{结果} \\
+\hline
+\endfirsthead
+\hline
+\textbf{变体} & \textbf{改动} & \textbf{结果} \\
+\hline
+\endhead
+正确实现 & patch 顺序与 head 轴都按上文处理 & \texttt{input\_tokens} 误差 \texttt{4.0e-05}，全部阶段 PASS \\
+\hline
+变体 A & patch 网格两轴交换（按列而不是按行取 patch） & \texttt{input\_tokens} 误差 \texttt{3.33e+01}，比容差大 5 个数量级 \\
+\hline
+变体 B & 不移动 head 轴，\texttt{(B,N,H,d)} 直接参与打分 & \texttt{last\_tokens} 误差 \texttt{1.27e+01} \\
+\hline
+变体 C & 输出投影漏写转置，直接乘 \texttt{visual.proj.T} & \texttt{matmul} 维度不匹配，立刻抛 \texttt{ValueError} \\
+\hline
+\end{longtable}
+\endgroup
+
+看完这张表我的感觉是：A 和 B 都不会报错，只有 C 会当场崩，所以光盯着最后的输出误差很难定位问题，得一个阶段一个阶段看。比如 \texttt{patches} 是 0，就说明 patch 顺序和 flatten 没问题，后面真要错也只能错在多头上。
+
+\subsection{失败与局限}
+
+其实六个 TODO 第一版跑下来就全过了，不过误差分布值得思考：\texttt{tokens} 阶段 \texttt{4.0e-05}，\texttt{block0} 只有 \texttt{7.1e-06}。我猜是因为 \texttt{embed} 里既有 patch 投影又有位置相加，而 helpers 里的 GELU 用 Python 循环算 \texttt{erf} 再转 float32，累加顺序跟参考实现不一样；后面 12 层的残差和归一化又吃掉一部分，最后只剩 \texttt{5.4e-07}。
+
+局限主要有几个：只测了 10 张 224$\times$224 的图，更大的 batch 和别的分辨率都没试；跑一次要 50 秒，离“能用”还差得远；只验证了图像塔，没跟文本塔连起来跑；对照实验也只做了三个变体。
+
+\subsection{改进}
+
+\begin{itemize}
+
+  \item GELU 别再走 Python 循环了，换成 \texttt{scipy.special.erf} 或者一次算一整块，每层省下来的 15 万次调用不算少；
+
+  \item 权重提前转置好再 \texttt{ascontiguousarray}，我这台机器上 \texttt{fc1} 从 \texttt{52.2 ms} 降到 \texttt{49.2 ms}，虽然不多但是白给的；
+
+  \item 把 \texttt{(B,N,D)} 摊平成 \texttt{(B*N,D)} 再乘，或者用 \texttt{np.einsum} 写多头注意力，小矩阵的 BLAS 效率会好一些；
+
+  \item 再加个 benchmark，记录不同 batch 的耗时，方便和 PyTorch 版对比。
+
+\end{itemize}
+
+
+\section{本人贡献}
+
+\begin{itemize}
+
+  \item 六个 TODO 都是我自己写的，assets 以外的七个数值阶段进行测试；
+
+  \item 表 1 的误差和表 2 的三个对照实验是我自己跑出来的，数据取自真实运行；仓库、README、依赖和提交记录也是我维护的（GitHub 见 2.3），文字和结论自己核对过。
+
+\end{itemize}
+
+\newpage
+
+% ============================================================
+% 批阅与成绩评定页
+% ============================================================
+\begin{tikzpicture}[remember picture, overlay]
+  \draw[thick]
+    ($(current page.north west)+(2cm,-3cm)$)
+    rectangle
+    ($(current page.south east)+(-2cm,3.5cm)$);
+\end{tikzpicture}
+
+\vspace{1cm}
+
+\noindent \textbf{指导教师批阅意见：}
+\vspace{6cm}
+\hfill
+
+\vspace{1cm}
+
+\noindent \textbf{成绩评定：}
+\vspace{2cm}
+\hfill
+
+\vspace{1cm}
+
+\noindent
+\hfill
+\textbf{指导教师签字：}\quad\quad\quad\quad\quad\\[0.5cm]
+
+\hfill
+\textbf{年}\quad\quad
+\textbf{月}\quad\quad
+\textbf{日}\quad
+
+\vspace{1cm}
+
+\noindent \textbf{备注：}
+
+\begin{tikzpicture}[remember picture, overlay]
+  \node[
+    anchor=north west,
+    inner sep=0pt,
+    text width=\dimexpr\paperwidth-4cm\relax
+  ] at ($(current page.south west)+(2cm,3.1cm)$) {
+    \begin{minipage}{\dimexpr\paperwidth-4cm\relax}
+      \small
+      \noindent
+      \textbf{注：}\;1、报告内的项目或内容设置，可根据实际情况加以调整和补充。\\[0.2cm]
+      \phantom{\textbf{注：}\;}2、教师批改学生实验报告时间应在学生提交实验报告时间后 10 日内。
+    \end{minipage}
+  };
+\end{tikzpicture}
+
+\end{document}
